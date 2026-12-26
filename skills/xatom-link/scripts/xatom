@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Generic CLI for the XAtom agent bridge. Standard library only."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+STATE_DIR = Path(os.environ.get("XATOM_STATE_DIR", Path.home() / ".xatom-link"))
+TOKEN_FILE = STATE_DIR / "agent-token"
+BRIDGE_FILE = STATE_DIR / "bridge-url"
+
+
+def fail(message, code=1):
+    print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def bridge_url():
+    url = os.environ.get("XATOM_BRIDGE_URL", "").strip()
+    if not url and BRIDGE_FILE.exists():
+        url = BRIDGE_FILE.read_text(encoding="utf-8").strip()
+    if not url:
+        fail("Set XATOM_BRIDGE_URL to the public bridge address.")
+    return url.rstrip("/")
+
+
+def agent_token():
+    token = os.environ.get("XATOM_AGENT_TOKEN", "").strip()
+    if not token and TOKEN_FILE.exists():
+        token = TOKEN_FILE.read_text(encoding="utf-8").strip()
+    if not token:
+        fail("Pair first, or set XATOM_AGENT_TOKEN.")
+    return token
+
+
+def save_pairing(token, url):
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    TOKEN_FILE.write_text(token + "\n", encoding="utf-8")
+    TOKEN_FILE.chmod(0o600)
+    BRIDGE_FILE.write_text(url + "\n", encoding="utf-8")
+
+
+def request(method, path, payload=None, token=None, timeout=30):
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(bridge_url() + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            body = response.read().decode("utf-8")
+            return json.loads(body) if body else {}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw)
+            message = parsed.get("message") or parsed.get("error") or raw
+        except json.JSONDecodeError:
+            message = raw or str(exc)
+        fail(f"{exc.code} {message}", 2)
+    except urllib.error.URLError as exc:
+        fail(f"Bridge request failed: {exc.reason}", 2)
+
+
+def dump(payload):
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def cmd_pair(args):
+    result = request("POST", "/v1/pair/complete", {"code": args.code})
+    token = result.get("agentToken")
+    if not token:
+        fail("Pairing succeeded without a token.", 2)
+    save_pairing(token, result.get("bridgeUrl") or bridge_url())
+    public = dict(result)
+    public.pop("agentToken", None)
+    dump(public)
+
+
+def cmd_unpair(_args):
+    dump(request("POST", "/v1/unpair", {}, token=agent_token()))
+    if TOKEN_FILE.exists():
+        TOKEN_FILE.unlink()
+
+
+def cmd_session(_args):
+    dump(request("GET", "/v1/session", token=agent_token()))
+
+
+def cmd_tools(_args):
+    dump(request("GET", "/v1/tools", token=agent_token()))
+
+
+def cmd_call(args):
+    try:
+        arguments = json.loads(args.arguments)
+    except json.JSONDecodeError:
+        fail("arguments must be a JSON object.")
+    if not isinstance(arguments, dict):
+        fail("arguments must be a JSON object.")
+    payload = {"source": args.source, "name": args.name, "arguments": arguments}
+    if args.turn_id:
+        payload["turnId"] = args.turn_id
+    dump(request("POST", "/v1/tools/call", payload, token=agent_token(), timeout=45))
+
+
+def cmd_listen(args):
+    query = urllib.parse.urlencode({"timeout": args.timeout})
+    result = request("GET", f"/v1/inbox/next?{query}", token=agent_token(), timeout=args.timeout + 5)
+    dump(result.get("turn"))
+
+
+def cmd_reply(args):
+    dump(request("POST", f"/v1/turns/{args.turn_id}/reply", {"text": args.text}, token=agent_token()))
+
+
+def cmd_speak(args):
+    dump(request("POST", "/v1/device/speak", {"text": args.text}, token=agent_token()))
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="xatom", description="XAtom device bridge CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    pair = sub.add_parser("pair", help="Submit a device pairing code")
+    pair.add_argument("code")
+    pair.set_defaults(func=cmd_pair)
+
+    unpair = sub.add_parser("unpair", help="Remove this agent's pairing")
+    unpair.set_defaults(func=cmd_unpair)
+
+    session = sub.add_parser("session", help="Show the paired device session")
+    session.set_defaults(func=cmd_session)
+
+    tools = sub.add_parser("tools", help="List current device and endpoint tools")
+    tools.set_defaults(func=cmd_tools)
+
+    call = sub.add_parser("call", help="Call one device or endpoint tool")
+    call.add_argument("source", choices=("device", "endpoint"))
+    call.add_argument("name")
+    call.add_argument("arguments", nargs="?", default="{}")
+    call.add_argument("--turn-id")
+    call.set_defaults(func=cmd_call)
+
+    listen = sub.add_parser("listen", help="Wait for the next turn routed to this agent")
+    listen.add_argument("--timeout", type=int, default=25)
+    listen.set_defaults(func=cmd_listen)
+
+    reply = sub.add_parser("reply", help="Reply to a device turn")
+    reply.add_argument("turn_id")
+    reply.add_argument("text")
+    reply.set_defaults(func=cmd_reply)
+
+    speak = sub.add_parser("speak", help="Speak on the current live session")
+    speak.add_argument("text")
+    speak.set_defaults(func=cmd_speak)
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

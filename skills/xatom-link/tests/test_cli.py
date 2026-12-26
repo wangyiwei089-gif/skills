@@ -1,0 +1,86 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "scripts" / "xatom"
+
+
+class Handler(BaseHTTPRequestHandler):
+    last = None
+
+    def log_message(self, format, *args):
+        return
+
+    def _read(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(length) or b"{}")
+
+    def _send(self, payload, status=200):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        payload = self._read()
+        Handler.last = ("POST", self.path, payload, self.headers.get("Authorization"))
+        if self.path == "/v1/pair/complete":
+            self._send({"agentToken": "secret-token", "alias": "Dot", "isDefault": True, "bridgeUrl": "http://example"})
+            return
+        if self.path == "/v1/tools/call":
+            self._send({"callId": "c1", "result": payload})
+            return
+        self._send({"ok": True})
+
+    def do_GET(self):
+        Handler.last = ("GET", self.path, None, self.headers.get("Authorization"))
+        if self.path.startswith("/v1/inbox/next"):
+            self._send({"turn": None})
+            return
+        self._send({"alias": "Dot", "sessionActive": True})
+
+
+def run_cli(args, env):
+    return subprocess.run(
+        [sys.executable, str(CLI), *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+def test_cli_pair_hides_token_and_listen_requires_auth(tmp_path):
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    env = {
+        **dict(**{k: v for k, v in __import__("os").environ.items()}),
+        "XATOM_BRIDGE_URL": f"http://127.0.0.1:{server.server_address[1]}",
+        "XATOM_STATE_DIR": str(tmp_path),
+    }
+    try:
+        paired = run_cli(["pair", "123456"], env)
+        assert paired.returncode == 0, paired.stderr
+        body = json.loads(paired.stdout)
+        assert body["alias"] == "Dot"
+        assert "agentToken" not in body
+        assert (tmp_path / "agent-token").read_text(encoding="utf-8").strip() == "secret-token"
+
+        listed = run_cli(["listen", "--timeout", "1"], env)
+        assert listed.returncode == 0, listed.stderr
+        assert json.loads(listed.stdout) is None
+        assert Handler.last[3] == "Bearer secret-token"
+
+        bad = run_cli(["call", "device", "self.get_device_status", "[]"], env)
+        assert bad.returncode != 0
+        assert "JSON object" in bad.stderr
+    finally:
+        server.shutdown()
