@@ -1,6 +1,6 @@
 # XAtom Link HTTP API
 
-Base URL: `XATOM_BRIDGE_URL`.
+Base URL: `https://link.xatom.xyz`. A self-hosted bridge can override it with `XATOM_BRIDGE_URL`.
 
 Except `POST /v1/pair/complete`, send `Authorization: Bearer <agentToken>`.
 

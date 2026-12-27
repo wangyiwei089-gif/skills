@@ -8,7 +8,7 @@ license: MIT
 
 This skill lets a third-party agent talk to a paired Xiaozhi/XAtom device through the public bridge. It is not a device-side runtime skill. After pairing, this agent only receives turns routed to itself.
 
-Use the CLI in `scripts/xatom`. It needs Python 3 and the public bridge URL in `XATOM_BRIDGE_URL`. After pairing, the CLI stores `agentToken` locally. Do not print or share that token.
+Use the CLI in `scripts/xatom`. It needs Python 3 and already talks to `https://link.xatom.xyz`. After pairing, the CLI stores `agentToken` locally. Do not print or share that token.
 
 ## When to use
 

@@ -32,7 +32,8 @@ class Handler(BaseHTTPRequestHandler):
         payload = self._read()
         Handler.last = ("POST", self.path, payload, self.headers.get("Authorization"))
         if self.path == "/v1/pair/complete":
-            self._send({"agentToken": "secret-token", "alias": "Dot", "isDefault": True, "bridgeUrl": "http://example"})
+            host = self.headers.get("Host") or "127.0.0.1"
+            self._send({"agentToken": "secret-token", "alias": "Dot", "isDefault": True, "bridgeUrl": f"http://{host}"})
             return
         if self.path == "/v1/tools/call":
             self._send({"callId": "c1", "result": payload})
@@ -82,5 +83,24 @@ def test_cli_pair_hides_token_and_listen_requires_auth(tmp_path):
         bad = run_cli(["call", "device", "self.get_device_status", "[]"], env)
         assert bad.returncode != 0
         assert "JSON object" in bad.stderr
+
+        saved = dict(env)
+        saved.pop("XATOM_BRIDGE_URL", None)
+        listed = run_cli(["listen", "--timeout", "1"], saved)
+        assert listed.returncode == 0, listed.stderr
+        assert json.loads(listed.stdout) is None
     finally:
         server.shutdown()
+
+
+def test_cli_defaults_to_public_bridge(tmp_path, monkeypatch):
+    import importlib.machinery
+    import importlib.util
+
+    monkeypatch.delenv("XATOM_BRIDGE_URL", raising=False)
+    monkeypatch.setenv("XATOM_STATE_DIR", str(tmp_path))
+    loader = importlib.machinery.SourceFileLoader("xatom_cli", str(CLI))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    assert module.bridge_url() == "https://link.xatom.xyz"

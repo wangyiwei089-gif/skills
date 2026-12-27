@@ -16,6 +16,7 @@ import urllib.request
 STATE_DIR = Path(os.environ.get("XATOM_STATE_DIR", Path.home() / ".xatom-link"))
 TOKEN_FILE = STATE_DIR / "agent-token"
 BRIDGE_FILE = STATE_DIR / "bridge-url"
+DEFAULT_BRIDGE_URL = "https://link.xatom.xyz"
 
 
 def fail(message, code=1):
@@ -28,7 +29,7 @@ def bridge_url():
     if not url and BRIDGE_FILE.exists():
         url = BRIDGE_FILE.read_text(encoding="utf-8").strip()
     if not url:
-        fail("Set XATOM_BRIDGE_URL to the public bridge address.")
+        url = DEFAULT_BRIDGE_URL
     return url.rstrip("/")
 
 
