@@ -66,7 +66,7 @@ Use the original tool name from the device or endpoint. If `turnId` is present, 
 
 `GET /v1/inbox/next?timeout=25`
 
-Long-polls the next turn routed to this agent.
+Long-polls the next turn routed to this agent. `scripts/xatom listen` repeats this poll until a turn arrives and retries temporary network and server errors with backoff. Use `scripts/xatom listen --once` to poll only once.
 
 ```json
 {"turn": null}

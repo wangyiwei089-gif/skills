@@ -1,9 +1,12 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import threading
+
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,6 +15,8 @@ CLI = ROOT / "scripts" / "xatom"
 
 class Handler(BaseHTTPRequestHandler):
     last = None
+    inbox_calls = 0
+    loop_until_turn = False
 
     def log_message(self, format, *args):
         return
@@ -43,6 +48,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         Handler.last = ("GET", self.path, None, self.headers.get("Authorization"))
         if self.path.startswith("/v1/inbox/next"):
+            Handler.inbox_calls += 1
+            if Handler.loop_until_turn and Handler.inbox_calls > 1:
+                self._send({"turn": {"turnId": "t1", "text": "今天天气怎么样"}})
+                return
             self._send({"turn": None})
             return
         self._send({"alias": "Dot", "sessionActive": True})
@@ -55,6 +64,7 @@ def run_cli(args, env):
         capture_output=True,
         text=True,
         env=env,
+        timeout=10,
     )
 
 
@@ -75,10 +85,17 @@ def test_cli_pair_hides_token_and_listen_requires_auth(tmp_path):
         assert "agentToken" not in body
         assert (tmp_path / "agent-token").read_text(encoding="utf-8").strip() == "secret-token"
 
-        listed = run_cli(["listen", "--timeout", "1"], env)
+        listed = run_cli(["listen", "--once", "--timeout", "1"], env)
         assert listed.returncode == 0, listed.stderr
         assert json.loads(listed.stdout) is None
         assert Handler.last[3] == "Bearer secret-token"
+
+        Handler.inbox_calls = 0
+        Handler.loop_until_turn = True
+        waited = run_cli(["listen", "--timeout", "1"], env)
+        Handler.loop_until_turn = False
+        assert waited.returncode == 0, waited.stderr
+        assert json.loads(waited.stdout)["turnId"] == "t1"
 
         bad = run_cli(["call", "device", "self.get_device_status", "[]"], env)
         assert bad.returncode != 0
@@ -86,7 +103,7 @@ def test_cli_pair_hides_token_and_listen_requires_auth(tmp_path):
 
         saved = dict(env)
         saved.pop("XATOM_BRIDGE_URL", None)
-        listed = run_cli(["listen", "--timeout", "1"], saved)
+        listed = run_cli(["listen", "--once", "--timeout", "1"], saved)
         assert listed.returncode == 0, listed.stderr
         assert json.loads(listed.stdout) is None
     finally:
@@ -104,3 +121,45 @@ def test_cli_defaults_to_public_bridge(tmp_path, monkeypatch):
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     assert module.bridge_url() == "https://link.xatom.xyz"
+
+
+@pytest.mark.parametrize(("responses", "options", "expected_error"), [
+    ([503, None, 200], [], None),
+    ([503, 200], ["--once"], "503"),
+    ([401, 200], [], "401"),
+])
+def test_listen_retries_only_transient_errors(responses, options, expected_error):
+    calls = []
+
+    class PollHandler(Handler):
+        def do_GET(self):
+            status = responses[len(calls)]
+            calls.append(status)
+            if status is None:
+                self.close_connection = True
+            elif status == 200:
+                self._send({"turn": {"turnId": "weather-turn"}})
+            else:
+                self._send({"message": "poll failed"}, status=status)
+
+    with HTTPServer(("127.0.0.1", 0), PollHandler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = run_cli(["listen", *options], {
+                **os.environ,
+                "XATOM_BRIDGE_URL": f"http://127.0.0.1:{server.server_address[1]}",
+                "XATOM_AGENT_TOKEN": "test-token",
+            })
+        finally:
+            server.shutdown()
+            thread.join()
+
+    if expected_error is None:
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["turnId"] == "weather-turn"
+        assert calls == responses
+    else:
+        assert result.returncode == 2
+        assert result.stderr.startswith(expected_error)
+        assert calls == responses[:1]

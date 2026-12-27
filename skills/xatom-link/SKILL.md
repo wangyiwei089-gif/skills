@@ -21,17 +21,18 @@ Use the CLI in `scripts/xatom`. It needs Python 3 and already talks to `https://
 1. Ask the user for the 6-digit pairing code spoken by the device.
 2. Run `scripts/xatom pair <code>`.
 3. Confirm the returned alias, device alias, and whether this agent is the default.
-4. Start `scripts/xatom listen` in the background and keep claiming turns routed to this agent.
+4. Start `scripts/xatom listen` in the background. This command keeps waiting until a device turn arrives. After you `reply`, start `listen` again immediately.
 
 The device user starts pairing by asking the device to connect this agent by name. This skill does not invent a pairing code.
 
 ## Device turns
 
-When `listen` returns a non-null `turn`:
+When `listen` returns a `turn`:
 
 1. Answer with this agent's own memory and persona.
 2. If the answer needs device or external capability, run `scripts/xatom tools`, then `scripts/xatom call`. Do not invent tool results.
 3. Send the final spoken reply with `scripts/xatom reply <turnId> <text>`.
+4. Start `scripts/xatom listen` again in the background.
 
 `listen` only returns turns routed to this agent. A turn named for another paired agent will not appear here.
 

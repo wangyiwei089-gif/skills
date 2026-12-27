@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import argparse
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
+import ssl
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -17,6 +20,11 @@ STATE_DIR = Path(os.environ.get("XATOM_STATE_DIR", Path.home() / ".xatom-link"))
 TOKEN_FILE = STATE_DIR / "agent-token"
 BRIDGE_FILE = STATE_DIR / "bridge-url"
 DEFAULT_BRIDGE_URL = "https://link.xatom.xyz"
+RETRYABLE_POLL_STATUS = {408, 429, 500, 502, 503, 504}
+
+
+class RetryablePollError(Exception):
+    pass
 
 
 def fail(message, code=1):
@@ -49,7 +57,7 @@ def save_pairing(token, url):
     BRIDGE_FILE.write_text(url + "\n", encoding="utf-8")
 
 
-def request(method, path, payload=None, token=None, timeout=30):
+def request(method, path, payload=None, token=None, timeout=30, *, retry_poll=False):
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     headers = {"Accept": "application/json"}
     if payload is not None:
@@ -62,6 +70,9 @@ def request(method, path, payload=None, token=None, timeout=30):
             body = response.read().decode("utf-8")
             return json.loads(body) if body else {}
     except urllib.error.HTTPError as exc:
+        if retry_poll and exc.code in RETRYABLE_POLL_STATUS:
+            exc.close()
+            raise RetryablePollError() from exc
         raw = exc.read().decode("utf-8", errors="replace")
         try:
             parsed = json.loads(raw)
@@ -70,7 +81,13 @@ def request(method, path, payload=None, token=None, timeout=30):
             message = raw or str(exc)
         fail(f"{exc.code} {message}", 2)
     except urllib.error.URLError as exc:
+        if retry_poll and not isinstance(exc.reason, ssl.SSLCertVerificationError):
+            raise RetryablePollError() from exc
         fail(f"Bridge request failed: {exc.reason}", 2)
+    except (TimeoutError, ConnectionError, IncompleteRead) as exc:
+        if retry_poll:
+            raise RetryablePollError() from exc
+        fail(f"Bridge request failed: {exc}", 2)
 
 
 def dump(payload):
@@ -116,9 +133,36 @@ def cmd_call(args):
 
 
 def cmd_listen(args):
-    query = urllib.parse.urlencode({"timeout": args.timeout})
-    result = request("GET", f"/v1/inbox/next?{query}", token=agent_token(), timeout=args.timeout + 5)
-    dump(result.get("turn"))
+    token = agent_token()
+    deadline = None if args.wait is None else time.monotonic() + max(args.wait, 0)
+    poll_timeout = min(max(args.timeout, 1), 60)
+    retry_delay = 0.5
+    while True:
+        slice_timeout = poll_timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                dump(None)
+                return
+            slice_timeout = min(slice_timeout, max(1, int(remaining)))
+        query = urllib.parse.urlencode({"timeout": slice_timeout})
+        try:
+            result = request(
+                "GET", f"/v1/inbox/next?{query}", token=token,
+                timeout=slice_timeout + 5, retry_poll=not args.once,
+            )
+        except RetryablePollError:
+            pause = retry_delay
+            if deadline is not None:
+                pause = min(pause, max(0, deadline - time.monotonic()))
+            time.sleep(pause)
+            retry_delay = min(retry_delay * 2, 5)
+            continue
+        retry_delay = 0.5
+        turn = result.get("turn")
+        if turn is not None or args.once:
+            dump(turn)
+            return
 
 
 def cmd_reply(args):
@@ -153,8 +197,10 @@ def build_parser():
     call.add_argument("--turn-id")
     call.set_defaults(func=cmd_call)
 
-    listen = sub.add_parser("listen", help="Wait for the next turn routed to this agent")
-    listen.add_argument("--timeout", type=int, default=25)
+    listen = sub.add_parser("listen", help="Wait until a turn is routed to this agent")
+    listen.add_argument("--timeout", type=int, default=25, help="Seconds for each inbox poll")
+    listen.add_argument("--wait", type=int, default=None, help="Stop after this many seconds if no turn arrives")
+    listen.add_argument("--once", action="store_true", help="Poll once and return null if no turn is ready")
     listen.set_defaults(func=cmd_listen)
 
     reply = sub.add_parser("reply", help="Reply to a device turn")
